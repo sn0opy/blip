@@ -12,6 +12,14 @@ image, or the Linux Flatpak (x86_64 or aarch64) or `.tar.gz` from the
 [releases](../../releases). Install the Flatpak with
 `flatpak install --user blip-<version>-linux-<arch>.flatpak`.
 
+The Windows and macOS builds aren't code signed, so the first launch needs one extra step:
+
+- **Windows:** SmartScreen shows "Windows protected your PC". Click *More info*, then *Run anyway*.
+- **macOS:** After moving blip to Applications, the first launch is blocked with "blip.app Not Opened".
+  Click *Done*, open *System Settings → Privacy & Security*, click *Open Anyway* next to the blip
+  message and confirm with your password. Alternatively, run
+  `xattr -dr com.apple.quarantine /Applications/blip.app` once in Terminal.
+
 To build from source you need Rust 1.95 or newer (the MSVC toolchain on Windows).
 
 ```sh
