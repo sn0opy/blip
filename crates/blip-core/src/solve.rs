@@ -55,7 +55,7 @@ impl Hint {
             .or_else(|| {
                 let pixel_um = pixel_size_um(img)?;
                 let focal_mm = img.get_f64("FOCALLEN")?;
-                (focal_mm > 0.0).then(|| ARCSEC_PER_MILLIRADIAN * pixel_um / focal_mm)
+                (focal_mm > 0.0).then_some(ARCSEC_PER_MILLIRADIAN * pixel_um / focal_mm)
             })
             .filter(|s| *s > 0.01 && *s < 600.0);
         Self {
@@ -365,7 +365,7 @@ impl Affine {
         let [[a, b], [c, d]] = self.linear;
         let det = a * d - b * c;
         let [tx, ty] = self.offset;
-        (det != 0.0).then(|| [(b * ty - d * tx) / det, (c * tx - a * ty) / det])
+        (det != 0.0).then_some([(b * ty - d * tx) / det, (c * tx - a * ty) / det])
     }
 
     /// The same pixel → sky mapping, expressed in the tangent plane at `to`.
