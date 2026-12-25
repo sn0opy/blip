@@ -380,6 +380,15 @@ fn consume_pressed(ctx: &egui::Context, wanted: impl Fn(&Binding) -> bool) -> Ve
     })
 }
 
+fn drop_repeated_steps(ctx: &egui::Context) {
+    let is_step = |key| bindings().any(|b| b.key == key && matches!(b.action, Step(_)));
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            !matches!(e, egui::Event::Key { key, pressed: true, repeat: true, .. } if is_step(*key))
+        });
+    });
+}
+
 impl App {
     /// Runs each pressed action once, even if several of its keys came in this frame.
     /// Opening the help or the settings drops the frame's other keys.
@@ -392,6 +401,9 @@ impl App {
         {
             return;
         }
+        if self.awaits_current() {
+            drop_repeated_steps(ctx);
+        }
         let mut actions = consume_pressed(ctx, |_| true);
         if let Some(&dialog) = actions.iter().find(|a| matches!(a, Help | Settings)) {
             actions = vec![dialog];
@@ -399,6 +411,11 @@ impl App {
         for action in actions {
             self.run(ctx, action);
         }
+    }
+
+    fn awaits_current(&self) -> bool {
+        self.current()
+            .is_some_and(|cur| self.shown.as_ref() != Some(cur) && self.cache.error(cur).is_none())
     }
 
     pub(super) fn run(&mut self, ctx: &egui::Context, action: Action) {
@@ -523,6 +540,33 @@ mod tests {
         };
         assert_eq!(pressed(Modifiers::SHIFT), [HandleRejected]);
         assert_eq!(pressed(Modifiers::NONE), [Reject]);
+    }
+
+    #[test]
+    fn only_held_navigation_keys_are_dropped() {
+        let ctx = egui::Context::default();
+        let frame = |key| {
+            let events = vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }];
+            ctx.begin_pass(egui::RawInput {
+                events,
+                ..Default::default()
+            });
+            drop_repeated_steps(&ctx);
+            let actions = consume_pressed(&ctx, |_| true);
+            ctx.end_pass().textures_delta.clear();
+            actions
+        };
+        assert_eq!(frame(Key::ArrowRight), [Step(1)]);
+        assert_eq!(frame(Key::ArrowRight), []);
+        assert_eq!(frame(Key::ArrowLeft), [Step(-1)]);
+        assert_eq!(frame(Key::Plus), [Boost(1)]);
+        assert_eq!(frame(Key::Plus), [Boost(1)]);
     }
 
     #[test]
