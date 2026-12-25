@@ -9,7 +9,11 @@ pub fn wgpu_options(backend: Option<&str>, present: Option<&str>) -> WgpuConfigu
     let egui_descriptor = setup.device_descriptor.clone();
     setup.device_descriptor = Arc::new(move |adapter| {
         let mut desc = egui_descriptor(adapter);
-        desc.required_limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
+        let available = adapter.limits();
+        let required = &mut desc.required_limits;
+        required.max_texture_dimension_2d = available.max_texture_dimension_2d;
+        required.max_buffer_size = available.max_buffer_size;
+        required.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
         desc
     });
     let backends = match backend {

@@ -7,7 +7,10 @@
 //! instead of aliased. Without wgpu render state, textures go through egui's texture
 //! manager instead (base level only, copied to the GPU by the UI thread).
 
+use super::render::{PreviewRenderer, Rendered};
+use blip_core::image::Image;
 use blip_core::overlay::{self, ClipMap};
+use blip_core::plan::PreviewPlan;
 use blip_core::process::Rgba8;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions, mutex::RwLock};
 use eframe::egui_wgpu::{RenderState, Renderer};
@@ -33,12 +36,12 @@ pub enum Filter {
 }
 
 /// Where textures go: our own wgpu textures, or egui's texture manager.
-#[derive(Clone)]
 pub enum Uploader {
     Wgpu {
         device: wgpu::Device,
         queue: wgpu::Queue,
         renderer: Arc<RwLock<Renderer>>,
+        previews: OnceLock<Option<PreviewRenderer>>,
     },
     Egui(egui::Context),
 }
@@ -50,6 +53,7 @@ impl Uploader {
                 device: rs.device.clone(),
                 queue: rs.queue.clone(),
                 renderer: rs.renderer.clone(),
+                previews: OnceLock::new(),
             },
             None => Self::Egui(ctx.clone()),
         }
@@ -67,6 +71,43 @@ impl Uploader {
         matches!(self, Self::Wgpu { .. })
     }
 
+    pub fn render(
+        &self,
+        name: &str,
+        img: &Image,
+        plan: &PreviewPlan,
+    ) -> Option<Result<(Texture, wgpu::CommandBuffer), OutOfMemory>> {
+        let Self::Wgpu {
+            device,
+            renderer,
+            previews,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let previews = previews
+            .get_or_init(|| PreviewRenderer::new(device))
+            .as_ref();
+        let previews = previews.filter(|p| p.supports(img, plan))?;
+        let rendered = previews.render(name, img, plan);
+        Some(rendered.map(|Rendered { texture, commands }| {
+            let bytes = (0..texture.mip_level_count())
+                .map(|l| texture.size().mip_level_size(l, texture.dimension()))
+                .map(|s| 4 * s.width as usize * s.height as usize)
+                .sum();
+            let owner = Owner::Wgpu(register(device, renderer, name, texture, Filter::Smooth));
+            (Texture { bytes, owner }, commands)
+        }))
+    }
+
+    /// Only from the UI thread: resizing the window panics while another one submits.
+    pub fn submit(&self, commands: wgpu::CommandBuffer) {
+        if let Self::Wgpu { queue, .. } = self {
+            queue.submit([commands]);
+        }
+    }
+
     /// `levels` is the base level followed by its mip chain (egui's textures use the base only).
     pub fn upload(
         &self,
@@ -80,6 +121,7 @@ impl Uploader {
                 device,
                 queue,
                 renderer,
+                ..
             } => (
                 levels.iter().map(size).sum(),
                 Owner::Wgpu(upload_wgpu(device, queue, renderer, name, &levels, filter)?),
@@ -103,13 +145,17 @@ impl Uploader {
 #[derive(Debug)]
 pub struct OutOfMemory;
 
-fn out_of_memory(scope: wgpu::ErrorScopeGuard) -> bool {
+pub fn out_of_memory(scope: wgpu::ErrorScopeGuard) -> bool {
+    matches!(scope_error(scope), Some(wgpu::Error::OutOfMemory { .. }))
+}
+
+pub fn scope_error(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
     // Native backends report scope results right away.
     let mut cx = Context::from_waker(Waker::noop());
-    matches!(
-        pin!(scope.pop()).poll(&mut cx),
-        Poll::Ready(Some(wgpu::Error::OutOfMemory { .. }))
-    )
+    match pin!(scope.pop()).poll(&mut cx) {
+        Poll::Ready(error) => error,
+        Poll::Pending => None,
+    }
 }
 
 fn upload_wgpu(
@@ -160,12 +206,19 @@ fn upload_wgpu(
             extent(level),
         );
     }
-    // Start the copy now instead of with the next frame's submission.
-    queue.submit(None);
     if out_of_memory(scope) {
         return Err(OutOfMemory);
     }
+    Ok(register(device, renderer, name, texture, filter))
+}
 
+fn register(
+    device: &wgpu::Device,
+    renderer: &Arc<RwLock<Renderer>>,
+    name: &str,
+    texture: wgpu::Texture,
+    filter: Filter,
+) -> WgpuTexture {
     let (filter_mode, mipmap_filter) = match filter {
         Filter::Smooth => (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear),
         Filter::Nearest => (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest),
@@ -181,11 +234,11 @@ fn upload_wgpu(
     let id = renderer
         .write()
         .register_native_texture_with_sampler_options(device, &view, sampler);
-    Ok(WgpuTexture {
+    WgpuTexture {
         id,
         renderer: renderer.clone(),
         _texture: texture,
-    })
+    }
 }
 
 /// A texture egui can draw. Freed when dropped.
@@ -224,6 +277,10 @@ impl Texture {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+}
+
+pub fn mip_count(width: usize, height: usize) -> u32 {
+    width.max(height).max(1).ilog2() + 1
 }
 
 /// `base` followed by its mip chain down to 1×1, box-filtered in linear light so
@@ -342,6 +399,18 @@ fn clip_level(kinds: &[u8], width: usize, height: usize) -> Level {
         width,
         height,
         pixels: overlay::colorize(kinds),
+    }
+}
+
+#[cfg(test)]
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        std::thread::yield_now();
     }
 }
 

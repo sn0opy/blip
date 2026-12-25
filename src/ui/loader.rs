@@ -17,11 +17,13 @@
 //! stars"), so a bad file can't take a worker down.
 
 use super::texture::{self, Filter, Level, Overlay, Texture, Uploader};
+use blip_core::plan::PreviewPlan;
 use blip_core::solve::{self, Hint, Solution};
 use blip_core::stars::StarStats;
 use blip_core::tilt::Tilt;
 use blip_core::{image, process, stars};
 use eframe::egui::{self, Pos2, Rect};
+use eframe::wgpu;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -62,6 +64,7 @@ impl Binning {
 
 pub struct Loaded {
     pub texture: Texture,
+    render_commands: Option<wgpu::CommandBuffer>,
     /// Clipped pixels, `None` if there are none.
     pub clip_overlay: Option<ClipOverlay>,
     pub size: [usize; 2],
@@ -71,7 +74,6 @@ pub struct Loaded {
     pub read_ms: f64,
     pub decode_ms: f64,
     pub process_ms: f64,
-    /// Building mipmaps and uploading.
     pub texture_ms: f64,
     pub info: String,
     pub clip: process::ClipStats,
@@ -337,7 +339,14 @@ impl Loader {
     }
 
     pub fn try_recv(&self) -> Option<Message> {
-        self.rx.try_recv().ok()
+        let mut message = self.rx.try_recv().ok()?;
+        if let Message::Image(_, _, Ok(loaded)) = &mut message
+            && let Some(commands) = loaded.render_commands.take()
+            && let Some(gpu) = self.shared.gpu.get()
+        {
+            gpu.uploader.submit(commands);
+        }
+        Some(message)
     }
 
     pub fn status(&self) -> LoaderStatus {
@@ -554,7 +563,7 @@ fn load(
         return None;
     }
 
-    // Before the GPU is ready, assume no texture size limit and redo the render if needed.
+    // Before the GPU is ready, assume no texture size limit and redo the plan if needed.
     let clip = process::clip_stats(&img);
     let limits = |u: &Uploader| (u.max_texture_side(), u.mipmaps());
     let (max_texture, mipmaps) = gpu
@@ -573,15 +582,13 @@ fn load(
         }
     }
 
-    let t = Instant::now();
     let Prepared {
-        r,
-        levels,
+        side,
+        plan,
         overlay,
-        process_ms,
-        mips_ms,
-        ..
+        mut process_ms,
     } = prepared;
+    let t = Instant::now();
     let name = path.to_string_lossy();
     let clip_overlay = overlay.map(|(o, uv)| {
         let texture = uploader.upload(&format!("{name} clipped"), o.levels, Filter::Nearest);
@@ -590,17 +597,32 @@ fn load(
     let Ok(clip_overlay) = clip_overlay.transpose() else {
         return Some(Err(LoadError::OutOfMemory));
     };
-    let Ok(texture) = uploader.upload(&name, levels, Filter::Smooth) else {
+    let mut texture_ms = ms(t);
+
+    let mut t = Instant::now();
+    let rendered = match uploader.render(&name, &img, &plan) {
+        Some(rendered) => rendered.map(|(texture, commands)| (texture, Some(commands))),
+        None => {
+            let levels = render_on_cpu(&img, side, settings.stretch, mipmaps);
+            process_ms += ms(t);
+            t = Instant::now();
+            uploader
+                .upload(&name, levels, Filter::Smooth)
+                .map(|texture| (texture, None))
+        }
+    };
+    let Ok((texture, commands)) = rendered else {
         return Some(Err(LoadError::OutOfMemory));
     };
-    let texture_ms = mips_ms + ms(t);
+    texture_ms += ms(t);
 
     let loaded = Loaded {
         texture,
         clip_overlay,
-        size: [r.width, r.height],
+        render_commands: commands,
+        size: [plan.width, plan.height],
         src_size: [img.width, img.height],
-        bin: r.bin,
+        bin: plan.bin,
         file_bytes: read.bytes,
         read_ms,
         decode_ms,
@@ -608,7 +630,7 @@ fn load(
         texture_ms,
         info: img.describe(),
         clip,
-        stretch: r.stretch,
+        stretch: plan.stretch,
         bayer: img.bayer,
         cards: img.cards.clone(),
         header: img.header.clone(),
@@ -623,11 +645,9 @@ fn load(
 
 struct Prepared {
     side: Option<usize>,
-    r: process::Rendered<process::Rgba8>,
-    levels: Vec<Level>,
+    plan: PreviewPlan,
     overlay: Option<(Overlay, Rect)>,
     process_ms: f64,
-    mips_ms: f64,
 }
 
 fn prepare(
@@ -637,45 +657,48 @@ fn prepare(
     max_texture: usize,
     mipmaps: bool,
 ) -> Prepared {
-    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     let t = Instant::now();
     // "Full resolution" falls back to the least binning that fits the GPU's texture size
     // limit (typically 8192 or 16384 px).
     let side = process::preview_side(img, settings.binning.max_side(img), max_texture);
-    let (mut r, clip_points) =
-        process::render_preview::<process::Rgba8>(img, clip, side, settings.stretch);
-    let process_ms = ms(t);
-
-    let t = Instant::now();
-    let overlay = texture::clip_overlay(&clip_points, r.width, r.height, mipmaps).map(|o| {
-        let covered = [r.width, r.height].map(|s| s.div_ceil(o.cell) * o.cell);
+    let plan = PreviewPlan::new(img, side, settings.stretch);
+    let (w, h) = (plan.width, plan.height);
+    let clip_points = process::clip_points(img, clip, plan.bin, w, h, process::MAX_CLIP_POINTS);
+    let overlay = texture::clip_overlay(&clip_points, w, h, mipmaps).map(|o| {
+        let covered = [w, h].map(|s| s.div_ceil(o.cell) * o.cell);
         let uv = Rect::from_min_max(
             Pos2::ZERO,
-            Pos2::new(
-                r.width as f32 / covered[0] as f32,
-                r.height as f32 / covered[1] as f32,
-            ),
+            Pos2::new(w as f32 / covered[0] as f32, h as f32 / covered[1] as f32),
         );
         (o, uv)
     });
-    drop(clip_points);
+    Prepared {
+        side,
+        plan,
+        overlay,
+        process_ms: t.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn render_on_cpu(
+    img: &image::Image,
+    side: Option<usize>,
+    stretch: process::StretchParams,
+    mipmaps: bool,
+) -> Vec<Level> {
+    let r: process::Rendered<process::Rgba8> = match side {
+        None => process::render_full(img, stretch),
+        Some(side) => process::render(img, side, stretch),
+    };
     let base = Level {
         width: r.width,
         height: r.height,
-        pixels: std::mem::take(&mut r.pixels),
+        pixels: r.pixels,
     };
-    let levels = if mipmaps {
+    if mipmaps {
         texture::smooth_mips(base)
     } else {
         vec![base]
-    };
-    Prepared {
-        side,
-        r,
-        levels,
-        overlay,
-        process_ms,
-        mips_ms: ms(t),
     }
 }
 

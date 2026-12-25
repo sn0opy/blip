@@ -12,6 +12,7 @@ mod fits;
 pub mod grid;
 pub mod image;
 pub mod overlay;
+pub mod plan;
 pub mod process;
 #[cfg(feature = "solve")]
 pub mod solve;

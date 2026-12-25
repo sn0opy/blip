@@ -16,6 +16,7 @@ mod loader;
 mod menu;
 mod prefs;
 mod rejects;
+mod render;
 mod scan;
 mod status;
 mod texture;

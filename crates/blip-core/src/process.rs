@@ -11,7 +11,7 @@ use rayon::prelude::*;
 /// Full-resolution stretch statistics are taken from about this many pixels per channel.
 const FULL_STATS_SAMPLES: usize = 4_000_000;
 /// Clipped pixels collected for a preview's overlay.
-const MAX_CLIP_POINTS: usize = 4_000_000;
+pub const MAX_CLIP_POINTS: usize = 4_000_000;
 
 /// Each stretch boost step raises the target background by this many percentage points.
 pub const BOOST_STEP_PERCENT: u32 = 10;
@@ -222,28 +222,7 @@ fn debayer_stretch<P: Pixel>(
         return (Vec::new(), stretch_luts(&[(0.0, 0.0); 3], params).1);
     }
 
-    // Statistics from every `step`-th row pair (both Bayer row types). Interpolated
-    // pixels are less noisy than raw ones, so the MAD is taken after debayering too.
-    let step = (w * h / FULL_STATS_SAMPLES).max(1);
-    let rows: Vec<usize> = (0..h).filter(|y| (y / 2) % step == 0).collect();
-    let hist = rgb_histograms(&rows, rayon::current_num_threads(), |ys, hist| {
-        let mut buf = vec![0u16; 3 * w];
-        for &y in ys {
-            debayer_row(img, bayer, y, split3(&mut buf, w));
-            for (c, plane) in buf.chunks_exact(w).enumerate() {
-                let hist = &mut hist[c << 16..(c + 1) << 16];
-                for &v in plane {
-                    hist[v as usize] += 1;
-                }
-            }
-        }
-    });
-    let stats: Vec<(f64, f64)> = hist
-        .as_chunks::<65536>()
-        .0
-        .iter()
-        .map(|h| hist_median_mad(h))
-        .collect();
+    let stats = debayer_stats(img, bayer);
     let (luts, info) = stretch_luts(&stats, params);
 
     let (lr, lg, lb) = (&luts[0], &luts[1], &luts[2]);
@@ -262,6 +241,31 @@ fn debayer_stretch<P: Pixel>(
     (pixels, info)
 }
 
+pub(crate) fn debayer_stats(img: &Image, bayer: Bayer) -> Vec<(f64, f64)> {
+    let (w, h) = (img.width, img.height);
+    // Statistics from every `step`-th row pair (both Bayer row types). Interpolated
+    // pixels are less noisy than raw ones, so the MAD is taken after debayering too.
+    let step = (w * h / FULL_STATS_SAMPLES).max(1);
+    let rows: Vec<usize> = (0..h).filter(|y| (y / 2) % step == 0).collect();
+    let hist = rgb_histograms(&rows, rayon::current_num_threads(), |ys, hist| {
+        let mut buf = vec![0u16; 3 * w];
+        for &y in ys {
+            debayer_row(img, bayer, y, split3(&mut buf, w));
+            for (c, plane) in buf.chunks_exact(w).enumerate() {
+                let hist = &mut hist[c << 16..(c + 1) << 16];
+                for &v in plane {
+                    hist[v as usize] += 1;
+                }
+            }
+        }
+    });
+    hist.as_chunks::<65536>()
+        .0
+        .iter()
+        .map(|h| hist_median_mad(h))
+        .collect()
+}
+
 /// Split a `3 * w` buffer into R, G and B rows.
 fn split3(buf: &mut [u16], w: usize) -> [&mut [u16]; 3] {
     let (r, gb) = buf.split_at_mut(w);
@@ -271,7 +275,10 @@ fn split3(buf: &mut [u16], w: usize) -> [&mut [u16]; 3] {
 
 /// Lookup tables and the derived parameters of the linked stretch for channels with
 /// the given (median, MAD).
-fn stretch_luts(stats: &[(f64, f64)], params: StretchParams) -> (Vec<Vec<u8>>, StretchInfo) {
+pub(crate) fn stretch_luts(
+    stats: &[(f64, f64)],
+    params: StretchParams,
+) -> (Vec<Vec<u8>>, StretchInfo) {
     // One linked stretch for all channels after an optional multiplicative background
     // neutralization. Channels are scaled *up* to the brightest median so saturated
     // star cores stay white instead of picking up a color cast.
@@ -315,44 +322,68 @@ fn stretch_luts(stats: &[(f64, f64)], params: StretchParams) -> (Vec<Vec<u8>>, S
 /// least one pixel per axis (and may exceed `max_side`). Bayer images smaller than one
 /// 2x2 cell are interpolated at full resolution instead.
 pub fn bin_image(img: &Image, max_side: usize) -> (Vec<Vec<u16>>, usize, usize, usize) {
-    let max_side = max_side.max(1);
-    match img.bayer {
-        None => bin_mono(img, max_side),
-        Some(bayer) => bin_bayer(img, bayer, max_side),
+    let size = preview_size(img, Some(max_side));
+    let planes = bin_rows(img, size, 1);
+    (planes, size.width, size.height, size.bin)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviewSize {
+    pub width: usize,
+    pub height: usize,
+    pub bin: usize,
+}
+
+pub(crate) fn preview_size(img: &Image, side: Option<usize>) -> PreviewSize {
+    let (w, h) = (img.width, img.height);
+    let (long, short) = (w.max(h), w.min(h));
+    let bin = match side {
+        None => 1,
+        Some(_) if img.bayer.is_some() && short < 2 => 1,
+        // Even, so each output pixel covers whole Bayer cells.
+        Some(side) if img.bayer.is_some() => {
+            2 * (long / 2).div_ceil(side.max(1)).min(short / 2).max(1)
+        }
+        Some(side) => long.div_ceil(side.max(1)).min(short).max(1),
+    };
+    PreviewSize {
+        width: w / bin,
+        height: h / bin,
+        bin,
     }
 }
 
-fn bin_mono(img: &Image, max_side: usize) -> (Vec<Vec<u16>>, usize, usize, usize) {
-    let (sw, sh) = (img.width, img.height);
-    let f = sw.max(sh).div_ceil(max_side).min(sw.min(sh)).max(1);
-    let (w, h) = (sw / f, sh / f);
-    let planes = (0..img.planes)
+pub(crate) fn bin_rows(img: &Image, size: PreviewSize, row_step: usize) -> Vec<Vec<u16>> {
+    match img.bayer {
+        None => bin_mono(img, size, row_step),
+        Some(bayer) if size.bin == 1 => debayer_planes(img, bayer),
+        Some(bayer) => bin_bayer(img, bayer, size, row_step),
+    }
+}
+
+fn bin_mono(img: &Image, size: PreviewSize, row_step: usize) -> Vec<Vec<u16>> {
+    let (sw, w, f) = (img.width, size.width, size.bin);
+    let h = size.height.div_ceil(row_step);
+    (0..img.planes)
         .map(|p| {
             let src = img.plane(p);
             match f {
-                1 => src.to_vec(),
-                2 => bin_plane_by::<2>(src, sw, w, h),
-                3 => bin_plane_by::<3>(src, sw, w, h),
-                4 => bin_plane_by::<4>(src, sw, w, h),
-                _ => bin_plane(src, sw, f, w, h),
+                1 if row_step == 1 => src.to_vec(),
+                1 => bin_plane_by::<1>(src, sw, w, h, row_step),
+                2 => bin_plane_by::<2>(src, sw, w, h, row_step),
+                3 => bin_plane_by::<3>(src, sw, w, h, row_step),
+                4 => bin_plane_by::<4>(src, sw, w, h, row_step),
+                _ => bin_plane(src, sw, f, w, h, row_step),
             }
         })
-        .collect();
-    (planes, w, h, f)
+        .collect()
 }
 
-fn bin_bayer(img: &Image, bayer: Bayer, max_side: usize) -> (Vec<Vec<u16>>, usize, usize, usize) {
-    let (sw, sh) = (img.width, img.height);
-    if sw < 2 || sh < 2 {
-        return (debayer_planes(img, bayer), sw, sh, 1);
-    }
-    let src = &img.data;
-
-    // Even bin factor so each output pixel covers k x k whole Bayer cells.
-    let long = sw.max(sh);
-    let k = (long / 2).div_ceil(max_side).min(sw / 2).min(sh / 2).max(1);
-    let f = 2 * k;
-    let (w, h) = (sw / f, sh / f);
+fn bin_bayer(img: &Image, bayer: Bayer, size: PreviewSize, row_step: usize) -> Vec<Vec<u16>> {
+    let (src, sw) = (&img.data, img.width);
+    let (w, f) = (size.width, size.bin);
+    let h = size.height.div_ceil(row_step);
+    let k = f / 2;
     let [o_r, o_g1, o_g2, o_b] = bayer_cell_offsets(bayer, sw);
     let cells = (k * k) as u64;
 
@@ -364,7 +395,8 @@ fn bin_bayer(img: &Image, bayer: Bayer, max_side: usize) -> (Vec<Vec<u16>>, usiz
         .zip(g.par_chunks_mut(w))
         .zip(b.par_chunks_mut(w))
         .enumerate()
-        .for_each(|(oy, ((rr, gr), br))| {
+        .for_each(|(i, ((rr, gr), br))| {
+            let oy = i * row_step;
             if k == 1 {
                 let row = oy * f * sw;
                 for ox in 0..w {
@@ -391,7 +423,7 @@ fn bin_bayer(img: &Image, bayer: Bayer, max_side: usize) -> (Vec<Vec<u16>>, usiz
                 br[ox] = (sb / cells) as u16;
             }
         });
-    (planes, w, h, f)
+    planes
 }
 
 fn bayer_cell_offsets(bayer: Bayer, row_len: usize) -> [usize; 4] {
@@ -414,7 +446,13 @@ fn bayer_cell_offsets(bayer: Bayer, row_len: usize) -> [usize; 4] {
 /// Average `F`x`F` blocks of an `sw` wide plane into a `w`x`h` one. A fixed factor lets
 /// the block sums vectorize and turns the division into a multiplication; u32 sums
 /// can't overflow for factors up to 256.
-fn bin_plane_by<const F: usize>(src: &[u16], sw: usize, w: usize, h: usize) -> Vec<u16> {
+fn bin_plane_by<const F: usize>(
+    src: &[u16],
+    sw: usize,
+    w: usize,
+    h: usize,
+    row_step: usize,
+) -> Vec<u16> {
     const { assert!(F <= 256) };
     let div = (F * F) as u32;
     let mut dst = vec![0u16; w * h];
@@ -422,7 +460,8 @@ fn bin_plane_by<const F: usize>(src: &[u16], sw: usize, w: usize, h: usize) -> V
     // sequentially.
     dst.par_chunks_mut(w).enumerate().for_each_init(
         || vec![0u32; w],
-        |sums, (oy, row)| {
+        |sums, (i, row)| {
+            let oy = i * row_step;
             sums.fill(0);
             for sy in oy * F..oy * F + F {
                 let line = &src[sy * sw..][..w * F];
@@ -439,12 +478,13 @@ fn bin_plane_by<const F: usize>(src: &[u16], sw: usize, w: usize, h: usize) -> V
 }
 
 /// [`bin_plane_by`] for any factor.
-fn bin_plane(src: &[u16], sw: usize, f: usize, w: usize, h: usize) -> Vec<u16> {
+fn bin_plane(src: &[u16], sw: usize, f: usize, w: usize, h: usize, row_step: usize) -> Vec<u16> {
     let div = (f * f) as u64;
     let mut dst = vec![0u16; w * h];
     dst.par_chunks_mut(w).enumerate().for_each_init(
         || vec![0u64; w],
-        |sums, (oy, row)| {
+        |sums, (i, row)| {
+            let oy = i * row_step;
             sums.fill(0);
             for sy in oy * f..oy * f + f {
                 let line = &src[sy * sw..][..w * f];
