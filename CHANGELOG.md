@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+### Fixes
+
+- Show every image while holding a navigation key
+
+### Performance
+
+- Render previews on the GPU
+
 ## 0.9.1
 
 ### Fixes

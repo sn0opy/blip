@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "blip"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "ash",
  "blip-core",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "blip-core"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "bytemuck",
  "flate2",
