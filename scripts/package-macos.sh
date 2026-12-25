@@ -14,7 +14,7 @@ if ! command -v cargo-packager >/dev/null; then
     cargo install cargo-packager --version 0.11.8 --locked
 fi
 if ! command -v cargo-about >/dev/null; then
-    cargo install cargo-about --version 0.9.2 --locked --features cli
+    cargo install cargo-about --version 0.9.3 --locked --features cli
 fi
 
 targets=(aarch64-apple-darwin x86_64-apple-darwin)

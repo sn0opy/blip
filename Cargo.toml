@@ -10,7 +10,7 @@ license.workspace = true
 [dependencies]
 blip-core = { path = "crates/blip-core", features = ["solve"] }
 bytemuck.workspace = true
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "wgpu",
     "default_fonts",
     "accesskit",
@@ -18,15 +18,15 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "clipboard",
     "links",
 ] }
-egui_extras = { version = "0.37.0", default-features = false }
+egui_extras = { version = "0.38.1", default-features = false }
 rayon.workspace = true
-rfd = "0.17.2"
-ron = "0.12.2"
-trash = "5.4.0"
+rfd = "0.18.0"
+ron = "0.12.3"
+trash = "5.4.2"
 
 # With eframe's default features off, Linux needs its windowing backends enabled explicitly.
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "wayland",
     "x11",
 ] }
@@ -96,7 +96,7 @@ lto = "thin"
 codegen-units = 1
 
 [build-dependencies]
-winresource = "0.1.31"
+winresource = "0.1.34"
 
 [package.metadata.packager]
 product-name = "blip"

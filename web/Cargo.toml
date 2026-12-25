@@ -20,4 +20,4 @@ opt-level = 3
 
 [dependencies]
 blip-core = { path = "../crates/blip-core" }
-wasm-bindgen = "0.2.129"
+wasm-bindgen = "0.2.131"

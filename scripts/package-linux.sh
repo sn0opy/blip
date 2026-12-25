@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if ! command -v cargo-about >/dev/null; then
-    cargo install cargo-about --version 0.9.2 --locked --features cli
+    cargo install cargo-about --version 0.9.3 --locked --features cli
 fi
 
 cargo build --release --locked
